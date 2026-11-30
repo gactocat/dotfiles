@@ -4,6 +4,8 @@
 Subcommands:
   dispatch [--force] [--dry-run]   detect, reconcile, triage, launch and clean up (every 10 minutes)
   run-task <key>                   first-pass investigation inside the task's terminal, then hand over
+  bot-detect [--force] [--dry-run] for the Orca bot "assigner": detect, reconcile and triage, then queue
+                                   what changed in pending.json for the bot (no sessions, no ledger)
   list                             print the ledger
   status                           health summary
   run|skip|claim|retry <task>      manual controls (task id, Slack URL or key)
@@ -73,6 +75,8 @@ DEFAULTS = {
     "notify": True,
     "reminder_slots": ["11:00", "14:00", "17:00"],
     "go_live": 0,
+    "bot_mode": False,  # true for the Orca bot "assigner" (bot-detect); dispatch is refused
+    "bot_stall_runs": 6,  # detect failures in a row before the bot is told that detection has stopped
 }
 
 ACTIVE = ("new", "triaged", "running", "reported", "partial", "human", "skipped", "existing", "failed")
@@ -604,7 +608,7 @@ def triage(cfg, st, task):
         out["class"] = "investigate"
     task.update({"class": out["class"], "reason": out.get("reason"), "title": out.get("title"),
                  "summary": out.get("summary")})
-    if out["class"] in ("investigate", "question"):
+    if out["class"] in ("investigate", "question") and not cfg.get("bot_mode"):
         write_brief(cfg, task, out)
     if out["class"] in cfg["auto_classes"]:
         set_status(cfg, task, "triaged", "振り分け: %s" % out["class"])
@@ -867,6 +871,8 @@ def cleanup_closed(cfg, st, dry):
 
 
 def dispatch(cfg, args):
+    if cfg.get("bot_mode"):
+        raise SystemExit("bot_mode is on in %s: use bot-detect, not dispatch" % CONFIG_PATH)
     start = time.time()
     if not args.force and not within_work_hours(cfg):
         print("outside work hours")
@@ -921,6 +927,130 @@ def dispatch(cfg, args):
             return
         save_state(cfg, st)
         write_ledger(cfg, st)
+
+
+# ---------------------------------------------------------------- bot-detect (for the Orca bot "assigner")
+#
+# The bot's automation runs bot-detect.sh as its precheck every 10 minutes. bot-detect queues what changed
+# in <state_dir>/pending.json and exits 0 only when that file exists, so the bot runs only when there is
+# something to read. The bot renames the file before reading it. Nothing here starts sessions, writes the
+# ledger or touches Slack; the bot keeps one Orca item per task.
+
+PENDING_FILE = "pending.json"
+
+
+def bot_event(task):
+    """The event the bot has not been told about this task yet, or None."""
+    told = task.get("bot_told") or {}
+    same_epoch = bool(told) and told.get("epoch") == task.get("epoch")
+    status = task["status"]
+    if status == "closed":
+        return "closed" if same_epoch and told.get("event") in ("assigned", "existing") else None
+    if same_epoch:
+        return None
+    if status == "existing":
+        return "existing"
+    if status in ("triaged", "human", "skipped", "failed"):
+        return "assigned"
+    return None  # still "new": wait for triage
+
+
+def bot_payload(cfg, task, kind):
+    keys = ("task_id", "url", "channel_id", "channel_name", "priority", "description", "requester_id",
+            "assignee_ids", "created", "status", "class", "reason", "title", "summary", "closed_reason", "epoch")
+    p = {"event": kind}
+    p.update({k: task.get(k) for k in keys})
+    dl = deadline_of(task)
+    p["first_reply_deadline"] = dl.strftime("%Y-%m-%d %H:%M") if dl else ""
+    tri = os.path.join(task_dir(cfg, task["key"]), "triage.json")
+    p["triage_path"] = tri if os.path.exists(tri) else ""
+    p["note"] = (task.get("notes") or [""])[-1]
+    return p
+
+
+def queue_pending(cfg, events):
+    path = os.path.join(cfg["state_dir"], PENDING_FILE)
+    queued = []
+    if os.path.exists(path):
+        with open(path) as f:
+            queued = json.load(f)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(queued + events, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def bot_detect(cfg, args):
+    """Returns the exit code for the precheck: 0 when pending.json has something for the bot."""
+    if not cfg.get("bot_mode"):
+        raise SystemExit('bot-detect needs "bot_mode": true in %s' % CONFIG_PATH)
+    pending = os.path.join(cfg["state_dir"], PENDING_FILE)
+    if not args.force and not within_work_hours(cfg):
+        return 1
+    start = time.time()
+    with Lock(cfg):
+        st = load_state(cfg)
+        if not cfg.get("go_live"):
+            raise SystemExit("go_live is not set in %s" % CONFIG_PATH)
+        msgs = detect(cfg, st)
+        if msgs is not None:
+            apply_messages(cfg, st, msgs)
+            verify_open(cfg, st)
+
+        lim = cfg["limits"]
+        queue = sorted((t for t in st["tasks"].values() if t["status"] == "new"),
+                       key=lambda t: (PRIORITY_ORDER.get(t.get("priority"), 9), t["created_epoch"]))
+        triaged = 0
+        for task in queue:
+            reason = prefilter(cfg, task)
+            if reason:
+                set_status(cfg, task, "skipped", reason)  # still shown to the bot, as a candidate to skip
+                continue
+            if triaged >= lim["triage_per_run"] or time.time() - start > lim["run_seconds"] - 70:
+                break
+            triage(cfg, st, task)
+            triaged += 1
+
+        now = time.time()
+        events = []
+        tasks = sorted(st["tasks"].values(),
+                       key=lambda t: (PRIORITY_ORDER.get(t.get("priority"), 9), t["created_epoch"]))
+        for task in tasks:
+            kind = bot_event(task)
+            if not kind:
+                continue
+            events.append(bot_payload(cfg, task, kind))
+            if not args.dry_run:
+                task["bot_told"] = {"event": kind, "epoch": task.get("epoch"), "at": now}
+
+        told_snaps = st.setdefault("bot_told_snapshots", {})
+        for bot, snap in sorted(st["snapshots"].items()):
+            if (snap.get("ts") or 0) > (told_snaps.get(bot) or 0):
+                events.append({"event": "reminder", "bot": cfg["assigner_bots"].get(bot, bot),
+                               "at": fmt_time(snap["ts"]), "task_ids": snap.get("task_ids") or []})
+                if not args.dry_run:
+                    told_snaps[bot] = snap["ts"]
+
+        failures = st.get("detect_failures") or 0
+        if failures >= cfg["bot_stall_runs"] and not st.get("bot_told_stall"):
+            events.append({"event": "detect_stalled", "failures": failures,
+                           "last_detect_ok": fmt_time(st.get("last_detect_ok"))})
+            if not args.dry_run:
+                st["bot_told_stall"] = True
+        elif failures == 0 and st.get("bot_told_stall"):
+            events.append({"event": "detect_recovered", "last_detect_ok": fmt_time(st.get("last_detect_ok"))})
+            if not args.dry_run:
+                st["bot_told_stall"] = False
+
+        if args.dry_run:
+            print(json.dumps(events, ensure_ascii=False, indent=1))
+            log(cfg, "bot-detect DRY_RUN: %d events, state not saved" % len(events))
+            return 0 if events else 1
+        if events:
+            queue_pending(cfg, events)
+        save_state(cfg, st)
+    log(cfg, "bot-detect: %d events queued" % len(events))
+    return 0 if os.path.exists(pending) else 1
 
 
 # ---------------------------------------------------------------- run-task (inside the task's terminal)
@@ -1182,6 +1312,9 @@ def main():
     d = sub.add_parser("dispatch")
     d.add_argument("--force", action="store_true", help="run outside work hours")
     d.add_argument("--dry-run", action="store_true", help="detect and triage, but do not start sessions or save state")
+    b = sub.add_parser("bot-detect")
+    b.add_argument("--force", action="store_true", help="run outside work hours")
+    b.add_argument("--dry-run", action="store_true", help="print the events without saving state or pending.json")
     r = sub.add_parser("run-task")
     r.add_argument("key")
     sub.add_parser("list")
@@ -1194,8 +1327,12 @@ def main():
     cfg = load_config()
     if args.cmd == "dispatch":
         dispatch(cfg, args)
+    elif args.cmd == "bot-detect":
+        sys.exit(bot_detect(cfg, args))
     elif args.cmd == "run-task":
         run_task(cfg, args)
+    elif args.cmd == "list" and cfg.get("bot_mode"):
+        print("bot_mode: the tasks are the items of the Orca bot (orca bot item list --bot assigner --all)")
     elif args.cmd == "list":
         p = os.path.join(cfg["state_dir"], "ledger.md")
         print(open(p).read() if os.path.exists(p) else "no ledger yet")

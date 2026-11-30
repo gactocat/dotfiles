@@ -1,6 +1,6 @@
 ---
 name: assigner-autopilot
-description: slack-mention-assigner (content-eng-dev-assigner、contents-engineering-ops-assigner) から自分に割り当てられたタスクを 10 分ごとに見つけ、振り分けて、調べる価値のあるものだけ worktree と Claude Code のセッションを立てて一次調査させる仕組みの操作と設定。「自動調査の台帳を見せて」「assigner autopilot の状態は」「このタスクを自動調査して」「このタスクは手で対応するので外して」「autopilot を設定したい」「自動調査が動いていない」といった依頼で使う。
+description: slack-mention-assigner (content-eng-dev-assigner、contents-engineering-ops-assigner) から自分に割り当てられたタスクを 10 分ごとに見つけ、振り分けて、調べる価値のあるものだけ worktree と Claude Code のセッションを立てて一次調査させる仕組みの操作と設定。「自動調査の台帳を見せて」「assigner autopilot の状態は」「このタスクを自動調査して」「このタスクは手で対応するので外して」「autopilot を設定したい」「自動調査が動いていない」「assigner の Bot の検知が止まっている」「bot-detect を試したい」といった依頼で使う。2026-12 からは Orca の Bot「assigner」の precheck (bot-detect) としても使う。
 ---
 
 # assigner autopilot
@@ -27,6 +27,29 @@ scripts/run-task.sh → autopilot.py run-task
 - 始めた時点 (設定の `go_live`) より前の割り当ては「既存」として登録し、自動では立てない
 - 依頼者が本人、P5、秘書の台帳 (設定の `secretary_ledger`) にスレッドがあるものは見送る
 
+## Orca の Bot「assigner」で使う (bot_mode)
+
+2026-12 から、山田さんの割り当ては Orca の Bot「assigner」(`~/.orca/bots/assigner`) が 1 タスク 1 つの Item で扱う。Bot の automation の precheck が `scripts/bot-detect.sh` を 10 分ごとに流す。
+
+```
+Bot の automation (平日 9〜20 時、10 分ごと、Home Chat の続きで動く)
+  precheck: scripts/bot-detect.sh → autopilot.py bot-detect (設定は ~/.config/assigner-autopilot/bot.json)
+    1. 検知、2. 突き合わせ、3. 振り分け は dispatch と同じ
+    4. Bot にまだ伝えていない変化を <state_dir>/pending.json に足す
+       assigned (新しい割り当て。振り分けの結果つき。見送りの候補も status skipped で入る)
+       existing (有効にする前からの担当。振り分けはしない)、closed (解除、close、リマインドから消えた)
+       reminder (新しいリマインドがそろった。開いている Item のスレッドを読み直す合図)
+       detect_stalled、detect_recovered (検知が bot_stall_runs 回続けて失敗した、戻った)
+    5. pending.json があれば exit 0 (Bot の run が動く)、無ければ exit 1
+  run: Bot が pending.json を pending.taken-<時刻>.json に名前を変えてから読み、Item を作る・直す
+```
+
+- dispatch との違い: セッション (worktree) を立てない、片付けない、`ledger.md` を書かない、一次調査のブリーフ (`brief.md`) を書かない。調べるかは山田さんが Bot のチャットで決め、Bot が worker を Item に紐づけて立てる
+- 状態は `bot.json` の `state_dir` (`~/.local/state/secretary/assigner-autopilot/bot/`) に分ける。dispatch の `state.json` と `ledger.md` は 2026-11-16 までの記録として残し、書き換えない
+- `bot_mode` が true の設定で `dispatch` を流すと断る。`list` は Bot の Item を見るよう案内するだけ
+- 試し実行: `DRY_RUN=1 FORCE=1 ~/.claude/skills/assigner-autopilot/scripts/bot-detect.sh` (変化を表示するだけで、状態も pending.json も書かない)
+- Slack に書かないのは Bot の側で守る: Bot のフォルダの `.claude/settings.json` の hook (`.claude/hooks/slack-guard.py`) が、Claude の Slack のコネクタの読み取りと下書き以外を止める
+
 ## ファイル
 
 | 場所 | 中身 |
@@ -36,6 +59,7 @@ scripts/run-task.sh → autopilot.py run-task
 | `<state_dir>/ledger.md` | 台帳 (人が読む)。dispatch のたびに書き直す |
 | `<state_dir>/tasks/<key>/` | `triage.json`、`brief.md`、`report.md`、`result.json` |
 | `<state_dir>/dispatch.log`、`events.jsonl` | 動きの記録と、状態の変化の記録 |
+| `<state_dir>/pending.json` | bot_mode だけ。Bot がまだ読んでいない変化。Bot が名前を変えてから読む |
 
 `<key>` は TaskId の `#` を `-` に、`.` を消したもの (例 `C041EEB1S8M-1792031096573119`)。
 
